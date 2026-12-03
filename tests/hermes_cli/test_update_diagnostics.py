@@ -104,35 +104,38 @@ def attempt(tmp_path):
     def run(*, extra_rows=(), start=1_780_000_000, failed_health=None, stamp_commit=_COMMIT,
             gateway_state="running", platform_state="connected", desktop_running=True,
             gateway_running=True, modern_receipt=False, legacy_start=True, override_start=None,
-            gateway_pid_reused=False):
+            gateway_pid_reused=False, receipt_offset=0, gateway_offset=11, gateway_commit=None,
+            desktop_offset=20):
+        receipt_start = start + receipt_offset
         health = dict(_HEALTH)
         if failed_health:
             health[failed_health] = False
         if modern_receipt:
             _write_json(home / "logs/update_receipts/latest.json", {
-                "started_at": _iso(start), "finished_at": _iso(start + 2),
+                "started_at": _iso(receipt_start), "finished_at": _iso(receipt_start + 2),
                 "outcome": "success", "post_update": {"sha": _COMMIT},
             })
         else:
             _write_json(receipt_path, {
-                "started_at": _iso(start) if legacy_start else None,
-                "timestamp": start + 2, "success": True, "health": health,
+                "started_at": _iso(receipt_start) if legacy_start else None,
+                "timestamp": receipt_start + 2, "success": True, "health": health,
                 "target_sha": _COMMIT, "target_ref": "refs/remotes/fork/fork-integration",
                 "resulting_head": _COMMIT,
             })
         _write_json(stamp_path, {"commit": stamp_commit, "branch": "fork-integration", "builtAt": _iso(start + 10)})
         _write_json(gateway_path, {
-            "pid": 420, "start_time": round((start + 11) * 100),
+            "pid": 420, "start_time": round((start + gateway_offset) * 100),
+            "code_sha": gateway_commit,
             "gateway_state": gateway_state, "platforms": {"telegram": {"state": platform_state}},
         })
         rows = list(extra_rows)
         if gateway_running:
             rows.append(_process(
                 420, "python.exe", "-m", "hermes_cli.main", "gateway", "run",
-                created=start + (12 if gateway_pid_reused else 11),
+                created=start + gateway_offset + int(gateway_pid_reused),
             ))
         if desktop_running:
-            rows.append(_process(421, "Hermes.exe", exe=desktop, created=start + 20))
+            rows.append(_process(421, "Hermes.exe", exe=desktop, created=start + desktop_offset))
         return audit_windows_desktop_update(
             home=home, checkout=checkout, temp_dir=temp_dir, process_rows=rows, started_at=override_start,
         )
@@ -191,7 +194,7 @@ def test_live_edge_updater_profile_fails_cleanup(attempt):
 def test_healthy_receipt_matching_build_live_services_and_cleanup_pass(attempt):
     run, _, _ = attempt
 
-    report = run()
+    report = run(gateway_commit=_COMMIT)
     assert report["ok"] is True
     assert report["health"] == _HEALTH
     assert report["checks"] == dict.fromkeys(("receipt", "desktop_build", "relaunch", "cleanup"), True)
@@ -230,6 +233,58 @@ def test_legacy_receipt_can_use_handoff_attempt_start(attempt):
     report = run(legacy_start=False, override_start=started_at)
     assert report["started_at"] == started_at
     assert report["ok"] is True
+
+
+@pytest.mark.parametrize(("modern", "offset"), [(False, -10), (True, -1)], ids=["legacy", "modern"])
+def test_same_commit_receipt_from_earlier_attempt_fails(attempt, modern, offset):
+    run, _, _ = attempt
+    started_at = _iso(1_780_000_000)
+
+    report = run(modern_receipt=modern, legacy_start=False, receipt_offset=offset, override_start=started_at)
+    assert report["checks"] == {
+        "receipt": False, "desktop_build": True, "relaunch": True, "cleanup": True,
+    }
+    assert report["ok"] is False
+
+
+@pytest.mark.parametrize("modern_is_newer", [True, False])
+def test_default_receipt_path_prefers_newer_receipt(attempt, modern_is_newer):
+    run, _, _ = attempt
+    run(modern_receipt=not modern_is_newer, start=1_779_999_900)
+
+    report = run(modern_receipt=modern_is_newer)
+    expected = "latest.json" if modern_is_newer else ".hermes-update-receipt.json"
+    assert Path(report["receipt_path"]).name == expected
+    assert report["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("gateway_offset", "gateway_commit"), [(-1, _COMMIT), (11, "b" * 40)],
+    ids=["unrestarted", "wrong-code"],
+)
+def test_gateway_must_restart_on_target_commit(attempt, gateway_offset, gateway_commit):
+    run, _, _ = attempt
+
+    report = run(gateway_offset=gateway_offset, gateway_commit=gateway_commit)
+    assert report["checks"] == {
+        "receipt": True, "desktop_build": True, "relaunch": False, "cleanup": True,
+    }
+    assert report["ok"] is False
+
+
+def test_old_desktop_and_new_renderer_do_not_count_as_relaunched(attempt):
+    run, desktop_dir, _ = attempt
+    renderer = _process(
+        424, "Hermes.exe", "--type=renderer",
+        exe=desktop_dir / "release/win-unpacked/Hermes.exe", created=1_780_000_020,
+    )
+
+    report = run(desktop_offset=-1, extra_rows=[renderer])
+    assert report["processes"]["desktop"] == []
+    assert report["checks"] == {
+        "receipt": True, "desktop_build": True, "relaunch": False, "cleanup": True,
+    }
+    assert report["ok"] is False
 
 
 @pytest.mark.parametrize("corrupt", [False, True])

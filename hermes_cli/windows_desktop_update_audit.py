@@ -6,9 +6,9 @@ import json
 import os
 import re
 import subprocess
-from stat import S_ISDIR
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
+from stat import S_ISDIR
 from typing import Iterable, TypedDict
 
 from hermes_cli.config_read_scope import read_only_config
@@ -17,6 +17,7 @@ from hermes_cli.config_read_scope import read_only_config
 _HEALTH_CHECKS = ("critical_imports", "critical_syntax", "dependencies", "node_dependencies")
 _BUILD_SCRIPTS = {"build.mjs", "run-electron-builder.mjs", "electron-builder.js"}
 _UI_PREFIX = "hermes-update-ui-"
+_LEGACY_RECEIPT = ".hermes-update-receipt.json"
 
 
 class ProcessRow(TypedDict):
@@ -55,6 +56,28 @@ def _timestamp(value: object) -> float | None:
         return stamp.timestamp() if stamp.tzinfo is not None else None
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def _legacy_receipt_time(receipt: dict) -> float | None:
+    # The Desktop handoff records Unix seconds rather than an ISO timestamp.
+    stamp = receipt.get("timestamp")
+    if type(stamp) in (int, float) and 0 < stamp < float("inf"):
+        return stamp
+    return None
+
+
+def _latest_receipt(home: Path) -> tuple[Path, dict]:
+    legacy_path = home / _LEGACY_RECEIPT
+    modern_path = home / "logs/update_receipts/latest.json"
+    legacy = _read_object(legacy_path)
+    modern = _read_object(modern_path)
+    legacy_time = _legacy_receipt_time(legacy)
+    modern_time = _timestamp(modern.get("finished_at")) or _timestamp(modern.get("started_at"))
+    if legacy_time is not None and (modern_time is None or legacy_time >= modern_time):
+        return legacy_path, legacy
+    if legacy and not modern:
+        return legacy_path, legacy
+    return modern_path, modern
 
 
 def _commit(value: object) -> str | None:
@@ -123,7 +146,9 @@ def _classify_processes(
             # Windows gateway records store psutil's creation time in centiseconds.
             fingerprint = gateway.get("start_time")
             created = row["create_time"]
-            if fingerprint is not None and (created is None or round(created * 100) != fingerprint):
+            if started is None or created is None or created < started:
+                continue
+            if fingerprint is not None and round(created * 100) != fingerprint:
                 continue
             if looks_like_gateway_runtime_command_line(subprocess.list2cmdline(argv)):
                 found["gateway"].append(pid)
@@ -169,21 +194,25 @@ def audit_windows_desktop_update(
     """
     checkout = checkout.resolve()
     if receipt_path is None:
-        legacy_path = home / ".hermes-update-receipt.json"
-        receipt_path = legacy_path if legacy_path.exists() else home / "logs/update_receipts/latest.json"
+        receipt_path, receipt = _latest_receipt(home)
+    else:
+        receipt = _read_object(receipt_path)
     if desktop_exe is None:
         desktop_exe = checkout / "apps/desktop/release/win-unpacked/Hermes.exe"
     else:
         desktop_exe = desktop_exe.resolve()
 
-    receipt = _read_object(receipt_path)
     stamp_path = checkout / "apps/desktop/build/install-stamp.json"
     stamp = _read_object(stamp_path)
     gateway_path = home / "gateway_state.json"
     gateway = _read_object(gateway_path)
 
-    legacy = "health" in receipt or receipt_path.name == ".hermes-update-receipt.json"
+    legacy = "health" in receipt or receipt_path.name == _LEGACY_RECEIPT
+    receipt_start = _timestamp(receipt.get("started_at"))
+    recorded_start = started_at if started_at is not None else receipt.get("started_at")
+    start = _timestamp(started_at) if started_at is not None else receipt_start
     if legacy:
+        finished = _legacy_receipt_time(receipt)
         raw_health = _object(receipt.get("health"))
         health = {name: raw_health.get(name) is True for name in _HEALTH_CHECKS}
         commit = _commit(receipt.get("target_sha"))
@@ -194,10 +223,12 @@ def audit_windows_desktop_update(
     else:
         health = None
         commit = _commit(_object(receipt.get("post_update")).get("sha"))
-        receipt_succeeded = receipt.get("outcome") == "success" and _timestamp(receipt.get("finished_at")) is not None
+        finished = _timestamp(receipt.get("finished_at"))
+        receipt_succeeded = (
+            receipt.get("outcome") == "success" and start is not None and receipt_start is not None
+            and finished is not None and start <= receipt_start <= finished
+        )
     target_ref = receipt.get("target_ref")
-    recorded_start = started_at if started_at is not None else receipt.get("started_at")
-    start = _timestamp(recorded_start)
     built = _timestamp(stamp.get("builtAt"))
     process_inventory_ok = True
     try:
@@ -215,8 +246,13 @@ def audit_windows_desktop_update(
     ref_matches = not isinstance(target_ref, str) or not stamp.get("branch") or (
         _ref_branch(target_ref) == stamp.get("branch")
     )
+    gateway_sha = gateway.get("code_sha")
+    gateway_code_matches = gateway_sha is None or (commit is not None and _commit(gateway_sha) == commit)
     checks = {
-        "receipt": start is not None and commit is not None and receipt_succeeded,
+        "receipt": (
+            start is not None and finished is not None and finished >= start
+            and commit is not None and receipt_succeeded
+        ),
         "desktop_build": bool(
             commit and _commit(stamp.get("commit")) == commit and ref_matches
             and built is not None and start is not None and built >= start
@@ -224,6 +260,7 @@ def audit_windows_desktop_update(
         ),
         "relaunch": bool(
             gateway.get("gateway_state") == "running" and isinstance(raw_platforms, dict)
+            and gateway_code_matches
             and all(state in ("connected", "disabled") for state in platforms.values())
             and processes.get("gateway") and processes.get("desktop")
         ),
