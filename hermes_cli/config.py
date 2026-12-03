@@ -25,6 +25,7 @@ import yaml
 
 from hermes_cli.cli_output import line_input
 from hermes_cli.colors import Colors, color
+from hermes_cli.config_read_scope import config_read_only
 from hermes_cli import managed_scope
 from hermes_cli.default_soul import DEFAULT_SOUL_MD, is_legacy_template_soul
 from hermes_cli.secret_prompt import masked_secret_prompt
@@ -107,8 +108,10 @@ def _warn_config_parse_failure(
         key = (str(config_path), 0, 0)
     if key in _CONFIG_PARSE_WARNED:
         return
-    _CONFIG_PARSE_WARNED.add(key)
-    backup_path = _backup_corrupt_config(config_path)
+    backup_path = None
+    if not config_read_only.get():
+        _CONFIG_PARSE_WARNED.add(key)
+        backup_path = _backup_corrupt_config(config_path)
     msg = f"Failed to parse {config_path}: {exc}. " + _PARSE_FAILURE_FALLBACK_MSG.get(
         fallback, _PARSE_FAILURE_DEFAULTS_MSG)
     if backup_path is not None:
@@ -2198,7 +2201,9 @@ def _merge_managed_overlay(expanded: Dict[str, Any]) -> Tuple[Dict[str, Any], An
 
 def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
     with _CONFIG_LOCK:
-        ensure_hermes_home()
+        read_only = config_read_only.get()
+        if not read_only:
+            ensure_hermes_home()
         config_path = get_config_path()
         path_key = str(config_path)
 
@@ -2231,12 +2236,14 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
 
                 config = _deep_merge(config, user_config)
             except Exception as e:
-                lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
+                lkg_copy = _last_known_good_fallback(config_path, path_key, None if read_only else cache_sig, e)
                 if lkg_copy is not None:
                     return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
 
         normalized = _canonicalize_config(config)
         expanded, managed_config = _merge_managed_overlay(_expand_env_vars(normalized))
+        if read_only:
+            return expanded
         _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
         if cache_sig is not None:
             # The cache stores its own deepcopy so load_config() callers can mutate freely while
@@ -3803,7 +3810,8 @@ def _inject_profile_env_vars() -> None:
         pass
 
 
-_inject_profile_env_vars()
+if not config_read_only.get():
+    _inject_profile_env_vars()
 
 
 def _platform_plugin_manifests():
